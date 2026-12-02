@@ -25,7 +25,22 @@ USER_DATA = "user_data"
 LOG_FILE = "open.log"
 SCHEMA = 1
 
+ENGINES = ("camoufox", "edge")
+DEFAULT_ENGINE = "camoufox"
+DEFAULT_EDGE_LOCALE = "en-US"
+DEFAULT_EDGE_TIMEZONE = "America/Los_Angeles"
+
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def validate_engine(engine: Optional[str]) -> str:
+    value = (engine or DEFAULT_ENGINE).strip().lower()
+    if value not in ENGINES:
+        raise StoreError(
+            f"unsupported engine {engine!r}: choose one of {', '.join(ENGINES)}",
+            code="invalid_engine",
+        )
+    return value
 
 
 class StoreError(Exception):
@@ -54,12 +69,15 @@ def validate_name(name: str) -> str:
 class Profile:
     name: str
     created_at: str
+    engine: str = DEFAULT_ENGINE  # "camoufox" | "edge"
     proxy: Optional[str] = None  # full URL incl. credentials; never print it, use proxy_masked()
     extensions: List[str] = field(default_factory=list)
     bypass: List[str] = field(default_factory=list)  # hosts that skip the proxy (e.g. the extension's backend)
-    identity: Dict[str, Any] = field(default_factory=dict)  # {"os", "locale", "preset"}
+    identity: Dict[str, Any] = field(default_factory=dict)  # {"os", "locale", "preset"} (camoufox)
     identity_digest: Optional[str] = None
     identity_summary: Dict[str, Any] = field(default_factory=dict)
+    timezone: Optional[str] = None  # edge/chromium timezone_id, e.g. "America/Los_Angeles"
+    locale: Optional[str] = None  # edge/chromium locale, e.g. "en-US"
     schema: int = SCHEMA
 
     def proxy_obj(self) -> Optional[Proxy]:

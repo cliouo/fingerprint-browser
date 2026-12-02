@@ -8,6 +8,8 @@ every launch.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,10 +29,11 @@ class ExtensionInfo:
     gecko_id: Optional[str]
     hosts: Tuple[str, ...] = ()  # host names from host_permissions (and MV2 URL permissions)
     options_page: Optional[str] = None  # options_ui.page or options_page, relative to the extension root
+    chrome_id: Optional[str] = None  # deterministic 32-char Chromium extension id from manifest "key", if set
 
     def label(self) -> str:
-        gid = self.gecko_id or "NO GECKO ID"
-        return f"{self.name} {self.version} [{gid}] {self.path}"
+        eid = self.gecko_id or self.chrome_id or "NO GECKO ID"
+        return f"{self.name} {self.version} [{eid}] {self.path}"
 
 
 def gecko_id(manifest: dict) -> Optional[str]:
@@ -39,6 +42,25 @@ def gecko_id(manifest: dict) -> Optional[str]:
         if gecko.get("id"):
             return str(gecko["id"])
     return None
+
+
+def chrome_id(manifest: dict) -> Optional[str]:
+    """Deterministic Chromium extension id derived from the manifest's base64 public `key`."""
+    raw_key = manifest.get("key")
+    if not isinstance(raw_key, str) or not raw_key.strip():
+        return None
+    try:
+        der = base64.b64decode(raw_key.strip(), validate=True)
+    except (ValueError, TypeError):
+        return None
+    if not der:
+        return None
+    digest = hashlib.sha256(der).digest()[:16]
+    chars = []
+    for byte in digest:
+        chars.append(chr(ord("a") + (byte >> 4)))
+        chars.append(chr(ord("a") + (byte & 0x0F)))
+    return "".join(chars)
 
 
 def permission_hosts(manifest: dict) -> List[str]:
@@ -89,12 +111,13 @@ def inspect_extension(path: str) -> ExtensionInfo:
         gecko_id=gecko_id(manifest),
         hosts=tuple(permission_hosts(manifest)),
         options_page=options_page(manifest),
+        chrome_id=chrome_id(manifest),
     )
 
 
-def validate_extension(path: str, allow_no_gecko_id: bool = False) -> ExtensionInfo:
+def validate_extension(path: str, allow_no_gecko_id: bool = False, *, engine: str = "camoufox") -> ExtensionInfo:
     info = inspect_extension(path)
-    if not info.gecko_id and not allow_no_gecko_id:
+    if engine == "camoufox" and not info.gecko_id and not allow_no_gecko_id:
         raise ExtensionError(
             f"{path}: manifest has no browser_specific_settings.gecko.id, so Firefox would give it a new "
             "random id (and empty storage, i.e. no saved login) on every launch. Add a fixed gecko id, "

@@ -19,8 +19,8 @@ from fpb.store import Store
 
 SECRET = "Sup3rS3cret"
 FIXTURES = json.loads((Path(__file__).parent / "fixtures" / "json_contract_v1.json").read_text())
-VIEW_KEYS = set(FIXTURES["profile_view"])
-EXT_KEYS = set(FIXTURES["profile_view"]["extensions"][0]) | {"error"}  # "error": fpb addition
+VIEW_KEYS = set(FIXTURES["profile_view"]) | {"engine", "timezone", "locale"}
+EXT_KEYS = set(FIXTURES["profile_view"]["extensions"][0]) | {"error", "chrome_id"}  # fpb additions
 TOKEN = FIXTURES["injected_context"]["daemon_token"]
 
 
@@ -100,7 +100,7 @@ def test_new_show_list_shapes_and_no_password(home, ext, capsys):
     assert view["proxy"] == "http://user1:***@127.0.0.1:8080" and view["proxy_user"] == "user1"
     assert view["bypass"] == ["127.0.0.1", "localhost", "api.example.com"]
     assert view["extensions"] == [{"path": str(ext.resolve()), "gecko_id": "example-ext@example.com",
-                                   "name": "Example Extension", "version": "0.2.0", "error": ""}]
+                                   "chrome_id": None, "name": "Example Extension", "version": "0.2.0", "error": ""}]
     assert view["identity_digest"] == "d" * 32 and view["dir"] == str(home / "profiles" / "work1")
 
     code, data, err = run(capsys, "show", "work1", "--json")
