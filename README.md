@@ -1,6 +1,6 @@
-# fpb — a small fingerprint-browser launcher on Camoufox
+# fpb — a small multi-engine profile launcher (Camoufox & Microsoft Edge)
 
-`fpb` is a command-line launcher for [Camoufox](https://github.com/daijro/camoufox) (an anti-detect build of Firefox). One profile = one proxy + one fixed browser identity + one persistent Firefox profile directory + the extensions to load. It aims at being small and reliable, not feature-rich.
+`fpb` is a command-line launcher for [Camoufox](https://github.com/daijro/camoufox) (anti-detect Firefox) and system Microsoft Edge (`--engine edge`). One profile = one engine + one proxy + one persistent `user_data` directory + extensions. It aims at being small and reliable, not feature-rich.
 
 ## Install
 
@@ -22,6 +22,9 @@ Run commands with `uv run fpb ...` from the repository, or put `fpb` on your PAT
 ```sh
 # 1. create a profile: proxy + an unpacked extension (the directory with manifest.json)
 fpb new work1 --proxy 'http://user:pass@203.0.113.10:8000' --extension ~/my-extension/dist
+
+# or create a lightweight Microsoft Edge profile (requires an unauthenticated local proxy)
+fpb new edge1 --engine edge --proxy 'http://127.0.0.1:13101' --extension ~/my-extension/dist --timezone America/Los_Angeles --locale en-US
 
 # 2. what will sites see? exit IP, geo, timezone, locale, identity — through the proxy
 fpb check work1
@@ -63,7 +66,7 @@ fpb set-bypass work1 api.example.com      # or later; 'none' clears it
 
 ## Driving fpb from another program (`--json`)
 
-`list`, `show`, `new`, `set-proxy`, `set-bypass`, `set-extensions`, `close` and `open --detach` take `--json`. Then stdout carries exactly one JSON object and nothing else (anything meant for a person goes to stderr):
+`list`, `show`, `new`, `delete`, `set-proxy`, `set-bypass`, `set-extensions`, `close` and `open --detach` take `--json`. Then stdout carries exactly one JSON object and nothing else (anything meant for a person goes to stderr):
 
 - success: exit 0, `{"ok": true, ...}`;
 - failure: exit 1, `{"ok": false, "error": {"code": "...", "message": "..."}}`;
@@ -72,11 +75,11 @@ fpb set-bypass work1 api.example.com      # or later; 'none' clears it
 A profile is shown as:
 
 ```json
-{"name": "work1", "state": "open", "pid": 41234,
+{"name": "work1", "engine": "camoufox", "state": "open", "pid": 41234,
  "proxy": "http://user:***@203.0.113.10:8000", "proxy_user": "user",
  "bypass": ["api.example.com"],
- "extensions": [{"path": "/path/to/dist", "gecko_id": "example-ext@example.com", "name": "Example", "version": "1.2.0", "error": ""}],
- "identity_digest": "…", "dir": "/home/me/.fpb/profiles/work1", "error": ""}
+ "extensions": [{"path": "/path/to/dist", "gecko_id": "example-ext@example.com", "chrome_id": null, "name": "Example", "version": "1.2.0", "error": ""}],
+ "identity_digest": "…", "timezone": "", "locale": "", "dir": "/home/me/.fpb/profiles/work1", "error": ""}
 ```
 
 `state` is `open`, `closed` or `broken` (`profile.json` unreadable: only `name`, `state`, `error`). Without a proxy, `proxy` and `proxy_user` are `""`; `pid` is `null` while closed. The password is always `***`. Fields may be added later, never changed: ignore the ones you do not know.
@@ -85,12 +88,20 @@ A profile is shown as:
 |---|---|---|
 | `list` | `{"ok": true, "profiles": [<profile>…]}` | — |
 | `show NAME` | `{"ok": true, "profile": <profile>}` (plus `created_at`, `open_pid`, `identity_summary`) | `profile_not_found` |
-| `new NAME …` | `{"ok": true, "profile": <profile>}` | `profile_exists`, `invalid_proxy`, `invalid_extension`, `invalid_bypass`, `browser_missing`, `identity_failed` |
-| `set-proxy NAME URL` | same | `profile_not_found`, `profile_open`, `invalid_proxy` |
-| `set-bypass NAME HOSTS` | same | `profile_not_found`, `profile_open`, `invalid_bypass` |
-| `set-extensions NAME …` | same | `profile_not_found`, `invalid_extension` |
+| `new NAME …` | `{"ok": true, "profile": <profile>}` | `profile_exists`, `invalid_engine`, `invalid_proxy`, `invalid_extension`, `invalid_bypass`, `browser_missing`, `identity_failed` |
+| `delete NAME --yes` | `{"ok": true, "name", "deleted": true}` | `profile_not_found`, `profile_open`, `confirmation_required` |
+| `set-proxy NAME URL` | same as `new` | `profile_not_found`, `profile_open`, `invalid_proxy` |
+| `set-bypass NAME HOSTS` | same as `new` | `profile_not_found`, `profile_open`, `invalid_bypass` |
+| `set-extensions NAME …` | same as `new` | `profile_not_found`, `invalid_extension` |
 | `open NAME --detach [--ext-context ID=FILE]` | `{"ok": true, "name", "pid", "log", "ext_context": {"gecko_id", "injected", "error"} or null}` | `profile_not_found`, `already_open`, `invalid_ext_context`, `browser_missing`, `launch_failed`, `launch_timeout` |
 | `close NAME` | `{"ok": true, "name", "was_open", "pid"}` | `profile_not_found`, `close_failed` |
+
+### Edge engine (`--engine edge`)
+
+- Launches the system-installed Microsoft Edge via Playwright (`channel="msedge"`, persistent `user_data_dir`, `no_viewport=True`, default `locale="en-US"`, `timezone="America/Los_Angeles"`).
+- Creating a blank Edge profile skips Camoufox setup and identity generation, making disposable profile creation cheap.
+- **Unauthenticated proxy only**: `new`, `set-proxy` and `open` refuse proxy URLs containing a username/password for Edge profiles (`invalid_proxy`), because Playwright's Chromium driver disables cache and injects `pragma`/`cache-control: no-cache` headers whenever proxy credentials are supplied.
+- Extensions are loaded via `--disable-extensions-except` and `--load-extension` (no `gecko.id` required); `--ext-context` accepts either `gecko_id` or Chromium `chrome_id` (derived from `manifest.json` `"key"` when present) and injects via `chrome-extension://<id>/<options_page>#fpbctx=...`.
 
 Any command that takes a profile name may also fail with `invalid_name` (bad name) or `profile_broken` (its `profile.json` is unreadable), and any command with `internal` (a bug; details on stderr).
 

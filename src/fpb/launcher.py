@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional
 from . import identity as ident
 from .extensions import validate_extension
 from .proxy import redact
-from .store import Profile, Store, now_iso
+from .store import DEFAULT_EDGE_LOCALE, DEFAULT_EDGE_TIMEZONE, Profile, Store, now_iso
 
 if TYPE_CHECKING:
     from .extctx import ExtContext
@@ -54,9 +54,25 @@ def require_browser():
     return install
 
 
+def require_edge():
+    """The installed system Microsoft Edge binary."""
+    from .doctor import find_edge
+
+    edge = find_edge()
+    if edge is None:
+        raise LaunchError(
+            "Microsoft Edge is not installed: install Microsoft Edge (channel=msedge) to open Edge profiles",
+            code="browser_missing",
+        )
+    return edge
+
+
 def check_browser_for(profile: Profile) -> None:
     from . import doctor
 
+    if profile.engine == "edge":
+        require_edge()
+        return
     install = require_browser()
     if doctor.is_macos():
         try:
@@ -128,6 +144,39 @@ def launch_kwargs(store: Store, profile: Profile, *, geoip: Any = True, headless
     return kwargs
 
 
+def edge_launch_kwargs(store: Store, profile: Profile, *, headless: bool = False) -> Dict[str, Any]:
+    """The arguments fpb passes to Playwright's `chromium.launch_persistent_context` for an Edge profile."""
+    proxy = profile.proxy_obj()
+    if proxy and proxy.has_auth:
+        raise LaunchError(
+            "Edge profiles cannot use proxy authentication (Playwright Chromium disables cache and injects "
+            "pragma/cache-control: no-cache); use an unauthenticated local proxy",
+            code="invalid_proxy",
+        )
+    ext_dirs = [validate_extension(p, allow_no_gecko_id=True, engine="edge").path for p in profile.extensions]
+    kwargs: Dict[str, Any] = {
+        "user_data_dir": str(store.user_data_dir(profile.name)),
+        "channel": "msedge",
+        "headless": headless,
+        "no_viewport": True,
+        "locale": profile.locale or DEFAULT_EDGE_LOCALE,
+        "timezone_id": profile.timezone or DEFAULT_EDGE_TIMEZONE,
+    }
+    if ext_dirs:
+        joined = ",".join(ext_dirs)
+        kwargs["ignore_default_args"] = ["--disable-extensions"]
+        kwargs["args"] = [
+            f"--disable-extensions-except={joined}",
+            f"--load-extension={joined}",
+        ]
+    if proxy:
+        pw_proxy: Dict[str, str] = {"server": proxy.server}
+        if profile.bypass:
+            pw_proxy["bypass"] = ",".join(profile.bypass)
+        kwargs["proxy"] = pw_proxy
+    return kwargs
+
+
 def compute_options(store: Store, profile: Profile, *, geoip: Any = True, headless: bool = False) -> Dict[str, Any]:
     """Camoufox's launch_options() for the profile (does the geoip lookup)."""
     from camoufox.utils import launch_options
@@ -159,11 +208,21 @@ def identity_report(profile: Profile, config: Dict[str, Any]) -> List[str]:
     return lines
 
 
-def browser_pid(user_data_dir: str) -> Optional[int]:
-    """The main browser process using this profile directory (Playwright passes `-profile DIR`)."""
+def browser_pid(user_data_dir: str, engine: str = "camoufox") -> Optional[int]:
+    """The main browser process using this profile directory."""
     try:
         out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5).stdout
     except Exception:
+        return None
+    if engine == "edge":
+        needle = f"--user-data-dir={user_data_dir}"
+        for line in out.splitlines():
+            pid, _, command = line.strip().partition(" ")
+            if needle in command and "--type=" not in command:
+                try:
+                    return int(pid)
+                except ValueError:
+                    continue
         return None
     needle = f"-profile {user_data_dir} "
     for line in out.splitlines():
@@ -213,13 +272,15 @@ def _window_gone(context, pid: Optional[int]) -> bool:
     return not context.pages
 
 
-def _wait_until_closed(context, stop: Dict[str, bool], user_data_dir: Optional[str] = None) -> None:
+def _wait_until_closed(context, stop: Dict[str, bool], user_data_dir: Optional[str] = None,
+                       engine: str = "camoufox") -> None:
     """Block until the person closes the browser.
 
-    Linux/Windows: Firefox quits when its last window closes, which closes the
-    context; that is the only signal used (never a count of Playwright pages:
-    on Linux an extension opening and closing its own tabs ended a window that was still open).
-    macOS: Firefox stays running without windows, so the on-screen window
+    Linux/Windows: Firefox and Edge quit when their last window closes, which
+    closes the context; that is the only signal used (never a count of
+    Playwright pages: on Linux an extension opening and closing its own tabs
+    ended a window that was still open).
+    macOS: browsers stay running without windows, so the on-screen window
     list is checked together with the page list (_window_gone).
     """
     from playwright.sync_api import Error as PlaywrightError
@@ -228,7 +289,10 @@ def _wait_until_closed(context, stop: Dict[str, bool], user_data_dir: Optional[s
     closed = {"v": False}
     context.on("close", lambda *_: closed.__setitem__("v", True))
     mac = sys.platform == "darwin"
-    pid = browser_pid(user_data_dir) if (mac and user_data_dir) else None
+    if mac and user_data_dir:
+        pid = browser_pid(user_data_dir) if engine == "camoufox" else browser_pid(user_data_dir, engine=engine)
+    else:
+        pid = None
     empty_since: Optional[float] = None
     while not closed["v"] and not stop["v"]:
         try:
@@ -258,7 +322,6 @@ def run_open(store: Store, profile: Profile, url: Optional[str] = None,
     ext_context is passed to that extension's options page before the run is
     marked ready, so `open --detach` returns with the outcome known.
     """
-    from camoufox.sync_api import NewBrowser
     from playwright.sync_api import sync_playwright
 
     name = profile.name
@@ -273,20 +336,37 @@ def run_open(store: Store, profile: Profile, url: Optional[str] = None,
 
     previous = {s: signal.signal(s, _stop) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        print(f"[fpb] {name}: preparing (proxy {profile.proxy_masked()}, geoip lookup through it)...", flush=True)
-        options = compute_options(store, profile)
-        config = ident.config_from_options(options)
-        for line in identity_report(profile, config):
-            print(line, file=sys.stderr, flush=True)
-        print(
-            f"[fpb] {name}: exit IP {config.get('webrtc:ipv4') or config.get('webrtc:ipv6') or '?'}, "
-            f"timezone {config.get('timezone', '?')}, locale "
-            f"{config.get('locale:language', '?')}-{config.get('locale:region', '?')}",
-            flush=True,
-        )
+        if profile.engine == "edge":
+            edge_kw = edge_launch_kwargs(store, profile)
+            print(
+                f"[fpb] {name}: opening Edge (proxy {profile.proxy_masked()}, "
+                f"timezone {edge_kw['timezone_id']}, locale {edge_kw['locale']})...",
+                flush=True,
+            )
+            options = None
+        else:
+            print(f"[fpb] {name}: preparing (proxy {profile.proxy_masked()}, geoip lookup through it)...", flush=True)
+            options = compute_options(store, profile)
+            config = ident.config_from_options(options)
+            for line in identity_report(profile, config):
+                print(line, file=sys.stderr, flush=True)
+            print(
+                f"[fpb] {name}: exit IP {config.get('webrtc:ipv4') or config.get('webrtc:ipv6') or '?'}, "
+                f"timezone {config.get('timezone', '?')}, locale "
+                f"{config.get('locale:language', '?')}-{config.get('locale:region', '?')}",
+                flush=True,
+            )
+            edge_kw = None
         with sync_playwright() as pw:
             try:
-                context = NewBrowser(pw, from_options=options, persistent_context=True)
+                if profile.engine == "edge":
+                    kw = dict(edge_kw or {})
+                    user_data_dir = kw.pop("user_data_dir")
+                    context = pw.chromium.launch_persistent_context(user_data_dir, **kw)
+                else:
+                    from camoufox.sync_api import NewBrowser
+
+                    context = NewBrowser(pw, from_options=options, persistent_context=True)
             except Exception as exc:
                 raise LaunchError(redact(f"browser failed to start: {exc}", profile.secrets())) from None
             # Playwright dismisses alert/confirm/prompt by itself unless someone
@@ -299,10 +379,13 @@ def run_open(store: Store, profile: Profile, url: Optional[str] = None,
             try:
                 page = context.pages[0] if context.pages else context.new_page()
                 if ext_context is not None:
-                    from .extctx import inject
+                    from . import extctx
 
                     started = time.monotonic()
-                    outcome = inject(context, store.user_data_dir(name), ext_context)
+                    if profile.engine == "edge":
+                        outcome = extctx.inject_chromium(context, store.user_data_dir(name), ext_context)
+                    else:
+                        outcome = extctx.inject(context, store.user_data_dir(name), ext_context)
                     run_info["ext_context"] = outcome
                     state = "passed to its options page" if outcome["injected"] else f"NOT passed: {outcome['error']}"
                     print(f"[fpb] {name}: context for {ext_context.gecko_id} {state} "
@@ -318,7 +401,7 @@ def run_open(store: Store, profile: Profile, url: Optional[str] = None,
                 if on_ready:
                     on_ready(context)
                 if keep_open:
-                    _wait_until_closed(context, stop, str(store.user_data_dir(name)))
+                    _wait_until_closed(context, stop, str(store.user_data_dir(name)), engine=profile.engine)
             finally:
                 try:
                     context.close()

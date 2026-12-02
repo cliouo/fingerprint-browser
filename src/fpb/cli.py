@@ -16,7 +16,19 @@ from . import extctx
 from . import identity as ident
 from .extensions import ExtensionError, bypass_candidates, inspect_extension, validate_extension
 from .proxy import ProxyError, parse_bypass, parse_proxy, redact
-from .store import Profile, Store, StoreError, now_iso, stop_pid, validate_name
+from .store import (
+    DEFAULT_EDGE_LOCALE,
+    DEFAULT_EDGE_TIMEZONE,
+    DEFAULT_ENGINE,
+    ENGINES,
+    Profile,
+    Store,
+    StoreError,
+    now_iso,
+    stop_pid,
+    validate_engine,
+    validate_name,
+)
 from .views import profile_view
 
 # A command returns an exit code (text output, already printed) or, with
@@ -45,19 +57,25 @@ def _out(line: str = "") -> None:
     print(line, flush=True)
 
 
-def _validated_extensions(paths: List[str], allow_no_gecko_id: bool) -> List[str]:
+def _validated_extensions(paths: List[str], allow_no_gecko_id: bool, *, engine: str = DEFAULT_ENGINE) -> List[str]:
     out = []
     for path in paths or []:
-        info = validate_extension(path, allow_no_gecko_id=allow_no_gecko_id)
+        info = validate_extension(path, allow_no_gecko_id=allow_no_gecko_id, engine=engine)
         if info.path not in out:
             out.append(info.path)
     return out
 
 
-def _check_proxy(url: Optional[str]) -> Optional[str]:
+def _check_proxy(url: Optional[str], *, engine: str = DEFAULT_ENGINE) -> Optional[str]:
     if url is None or url.lower() in ("", "none", "direct"):
         return None
     proxy = parse_proxy(url)
+    if engine == "edge" and proxy.has_auth:
+        raise CliError(
+            "Edge/Chromium profiles do not allow proxy authentication (Playwright disables cache and injects "
+            "pragma/cache-control: no-cache); use an unauthenticated local proxy (e.g. http://127.0.0.1:<port>).",
+            code="invalid_proxy",
+        )
     if proxy.scheme == "socks5" and proxy.has_auth:
         # Playwright refuses it at launch ("Browser does not support socks5 proxy
         # authentication"); stable Camoufox (0.5.9) has no way around that.
@@ -134,29 +152,42 @@ def _print_summary(summary: dict, indent: str = "  ") -> None:
 
 def cmd_new(store: Store, args) -> Result:
     name = validate_name(args.name)
+    engine = validate_engine(getattr(args, "engine", DEFAULT_ENGINE))
     if store.exists(name):
         raise CliError(f"profile {name!r} already exists", code="profile_exists")
+    tz = (getattr(args, "timezone", None) or "").strip() or None
+    loc = (getattr(args, "locale", None) or "").strip() or None
+    if engine == "edge":
+        tz = tz or DEFAULT_EDGE_TIMEZONE
+        loc = loc or DEFAULT_EDGE_LOCALE
     profile = Profile(
         name=name,
         created_at=now_iso(),
-        proxy=_check_proxy(args.proxy),
-        extensions=_validated_extensions(args.extension, args.allow_no_gecko_id),
+        engine=engine,
+        proxy=_check_proxy(args.proxy, engine=engine),
+        extensions=_validated_extensions(args.extension, args.allow_no_gecko_id, engine=engine),
         bypass=_bypass(args.bypass),
+        timezone=tz,
+        locale=loc,
     )
     if profile.bypass and not profile.proxy:
         raise CliError("--bypass only applies with --proxy", code="invalid_bypass")
-    _identity_for_new(store, profile)
+    if engine == "camoufox":
+        _identity_for_new(store, profile)
     store.create(profile)
     if _json(args):
         return {"profile": profile_view(store, name)}
-    _out(f"created profile {name!r} in {store.dir(name)}")
+    _out(f"created profile {name!r} ({engine}) in {store.dir(name)}")
     _out(f"  proxy: {profile.proxy_masked()}")
     if profile.bypass:
         _out(f"  bypass (direct, not via the proxy): {', '.join(profile.bypass)}")
     for path in profile.extensions:
         _out(f"  extension: {inspect_extension(path).label()}")
-    _out("  identity (fixed for this profile):")
-    _print_summary(profile.identity_summary, "    ")
+    if engine == "edge":
+        _out(f"  locale: {profile.locale}  timezone: {profile.timezone}")
+    else:
+        _out("  identity (fixed for this profile):")
+        _print_summary(profile.identity_summary, "    ")
     _bypass_hint(profile)
     _out(f"next: fpb check {name}   then   fpb open {name}")
     return 0
@@ -228,23 +259,29 @@ def cmd_list(store: Store, args) -> Result:
     if not names:
         _out(f"no profiles in {store.profiles_dir} (create one with `fpb new <name>`)")
         return 0
-    rows = [("NAME", "STATE", "PROXY", "EXT", "SCREEN", "GPU")]
+    rows = [("NAME", "ENGINE", "STATE", "PROXY", "EXT", "SCREEN", "GPU")]
     for name in names:
         try:
             p = store.load(name)
         except Exception as exc:
-            rows.append((name, "BROKEN", str(exc)[:40], "", "", ""))
+            rows.append((name, "?", "BROKEN", str(exc)[:40], "", "", ""))
             continue
         pid = store.running_pid(name)
         s = p.identity_summary or {}
-        gpu = str(s.get("webGl:renderer", "?"))
-        gpu = gpu.replace("ANGLE (", "").split(" Direct3D")[0][:40]
+        if p.engine == "edge":
+            screen = p.timezone or DEFAULT_EDGE_TIMEZONE
+            gpu = p.locale or DEFAULT_EDGE_LOCALE
+        else:
+            screen = f"{s.get('screen.width', '?')}x{s.get('screen.height', '?')}"
+            gpu = str(s.get("webGl:renderer", "?"))
+            gpu = gpu.replace("ANGLE (", "").split(" Direct3D")[0][:40]
         rows.append((
             name,
+            p.engine,
             f"open:{pid}" if pid else "closed",
             p.proxy_masked(),
             str(len(p.extensions)),
-            f"{s.get('screen.width', '?')}x{s.get('screen.height', '?')}",
+            screen,
             gpu,
         ))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
@@ -263,12 +300,16 @@ def cmd_show(store: Store, args) -> Result:
                      "identity_summary": p.identity_summary})
         return {"profile": view}
     _out(f"name:       {p.name}")
+    _out(f"engine:     {p.engine}")
     _out(f"created:    {p.created_at}")
     _out(f"state:      {'open (pid %d)' % pid if pid else 'closed'}")
     _out(f"proxy:      {p.proxy_masked()}")
     _out(f"bypass:     {', '.join(p.bypass) if p.bypass else 'none'}")
     _out(f"directory:  {store.dir(p.name)}")
-    _out(f"launch:     os={p.identity.get('os')} locale={p.identity.get('locale')} geoip=True persistent_context=True")
+    if p.engine == "edge":
+        _out(f"launch:     channel=msedge locale={p.locale or DEFAULT_EDGE_LOCALE} timezone={p.timezone or DEFAULT_EDGE_TIMEZONE} persistent_context=True")
+    else:
+        _out(f"launch:     os={p.identity.get('os')} locale={p.identity.get('locale')} geoip=True persistent_context=True")
     if p.extensions:
         for path in p.extensions:
             try:
@@ -277,16 +318,22 @@ def cmd_show(store: Store, args) -> Result:
                 _out(f"extension:  MISSING/INVALID {exc}")
     else:
         _out("extension:  none")
-    _out(f"identity:   digest {p.identity_digest}")
-    _print_summary(p.identity_summary, "  ")
+    if p.engine != "edge":
+        _out(f"identity:   digest {p.identity_digest}")
+        _print_summary(p.identity_summary, "  ")
     return 0
 
 
-def cmd_delete(store: Store, args) -> int:
+def cmd_delete(store: Store, args) -> Result:
     validate_name(args.name)
     if not args.yes:
-        raise CliError(f"this deletes {store.dir(args.name)} including logins and cookies; re-run with --yes")
+        raise CliError(
+            f"this deletes {store.dir(args.name)} including logins and cookies; re-run with --yes",
+            code="confirmation_required",
+        )
     store.delete(args.name)
+    if _json(args):
+        return {"name": args.name, "deleted": True}
     _out(f"deleted {args.name}")
     return 0
 
@@ -295,7 +342,7 @@ def cmd_set_proxy(store: Store, args) -> Result:
     p = store.load(args.name)
     if store.running_pid(p.name):
         raise CliError(f"{p.name} is open; close it first, the proxy applies at the next open", code="profile_open")
-    p.proxy = _check_proxy(args.url)
+    p.proxy = _check_proxy(args.url, engine=p.engine)
     store.save(p)
     if _json(args):
         return {"profile": profile_view(store, p.name)}
@@ -322,7 +369,7 @@ def cmd_set_bypass(store: Store, args) -> Result:
 
 def cmd_set_extensions(store: Store, args) -> Result:
     p = store.load(args.name)
-    p.extensions = _validated_extensions(args.extension, args.allow_no_gecko_id)
+    p.extensions = _validated_extensions(args.extension, args.allow_no_gecko_id, engine=p.engine)
     store.save(p)
     if _json(args):
         return {"profile": profile_view(store, p.name)}
@@ -343,6 +390,8 @@ def cmd_accept_identity(store: Store, args) -> int:
     from .launcher import compute_options, require_browser
 
     p = store.load(args.name)
+    if p.engine != "camoufox":
+        raise CliError(f"{p.name} uses engine {p.engine!r}; accept-identity only applies to camoufox profiles")
     require_browser()
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=r"When using a proxy")
@@ -361,19 +410,39 @@ def cmd_accept_identity(store: Store, args) -> int:
 
 
 def cmd_check(store: Store, args) -> int:
-    from camoufox.geolocation import get_geolocation
-    from camoufox.ip import Proxy as CamoufoxProxy
-    from camoufox.ip import public_ip
-
-    from .launcher import LaunchError, compute_options, identity_report, install_redaction
+    from .launcher import LaunchError, compute_options, edge_launch_kwargs, identity_report, install_redaction, require_edge
 
     p = store.load(args.name)
     install_redaction(p)
     proxy = p.proxy_obj()
     _out(f"profile:   {p.name}")
+    _out(f"engine:    {p.engine}")
     _out(f"proxy:     {p.proxy_masked()}")
     if p.bypass:
-        _out(f"bypass:    {', '.join(p.bypass)} (direct; the exit IP below is the proxy's, used for timezone/geo/WebRTC)")
+        _out(f"bypass:    {', '.join(p.bypass)} (direct; the exit IP below is the proxy's)")
+    if p.engine == "edge":
+        try:
+            edge_bin = require_edge()
+            kw = edge_launch_kwargs(store, p)
+        except LaunchError as exc:
+            raise CliError(str(exc), code=exc.code) from None
+        _out(f"browser:   {edge_bin}")
+        _out(f"timezone:  {kw['timezone_id']}")
+        _out(f"locale:    {kw['locale']}")
+        try:
+            from camoufox.ip import Proxy as CamoufoxProxy
+            from camoufox.ip import public_ip
+
+            ip = public_ip(CamoufoxProxy(**proxy.to_playwright()).as_string() if proxy else None)
+            _out(f"exit IP:   {ip}")
+        except Exception as exc:
+            raise CliError(redact(f"exit IP lookup failed through {p.proxy_masked()}: {exc}", p.secrets())) from None
+        return 0
+
+    from camoufox.geolocation import get_geolocation
+    from camoufox.ip import Proxy as CamoufoxProxy
+    from camoufox.ip import public_ip
+
     try:
         ip = public_ip(CamoufoxProxy(**proxy.to_playwright()).as_string() if proxy else None)
     except Exception as exc:
@@ -403,7 +472,7 @@ def cmd_doctor(store: Store, args) -> int:
 
     def line(status: str, text: str) -> None:
         nonlocal problems
-        if status != "OK":
+        if status not in ("OK", "INFO"):
             problems += 1
         _out(f"[{status:4}] {text}")
 
@@ -419,6 +488,12 @@ def cmd_doctor(store: Store, args) -> int:
         line("OK", f"browser {install.version} at {install.install_dir}")
     else:
         line("FAIL", "Camoufox browser not installed: run `camoufox fetch` (or `uv run camoufox fetch`)")
+
+    edge_bin = doctor.find_edge()
+    if edge_bin:
+        line("OK", f"Microsoft Edge at {edge_bin}")
+    else:
+        line("INFO", "Microsoft Edge not found (only needed for --engine edge profiles)")
 
     try:
         from camoufox.geolocation import get_mmdb_path
@@ -454,15 +529,19 @@ def cmd_doctor(store: Store, args) -> int:
             except Exception as exc:
                 line("FAIL", f"profile {name}: unreadable ({exc})")
                 continue
+            if p.engine == "edge" and not edge_bin:
+                line("FAIL", f"profile {name}: uses engine edge, but Microsoft Edge is not installed")
             for path in p.extensions:
                 try:
                     info = inspect_extension(path)
-                    if not info.gecko_id:
+                    if p.engine == "camoufox" and not info.gecko_id:
                         line("WARN", f"profile {name}: {info.name} has no gecko id; its storage resets every launch")
                 except ExtensionError as exc:
                     line("FAIL", f"profile {name}: {exc}")
             px = p.proxy_obj() if p.proxy else None
-            if px and px.scheme == "socks5" and px.has_auth:
+            if px and p.engine == "edge" and px.has_auth:
+                line("FAIL", f"profile {name}: Edge profiles cannot use proxy authentication; set an unauthenticated local proxy (fpb set-proxy)")
+            elif px and px.scheme == "socks5" and px.has_auth:
                 line("FAIL", f"profile {name}: SOCKS5 with a password is not supported; use an HTTP endpoint (fpb set-proxy)")
         line("OK", f"{len(store.names())} profile(s) in {store.profiles_dir}")
     return 0 if problems == 0 or args.fix_fonts or args.restore_fonts else 1
@@ -476,12 +555,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"fpb {__version__}")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    p = sub.add_parser("new", help="create a profile with a fixed identity")
+    p = sub.add_parser("new", help="create a profile (camoufox with fixed identity, or edge)")
     p.add_argument("name")
-    p.add_argument("--proxy", help="http|https://[user:pass@]host:port or socks5://host:port (no SOCKS5 password; percent-encode special characters)")
+    p.add_argument("--engine", choices=ENGINES, default=DEFAULT_ENGINE,
+                   help="browser engine: camoufox (default) or edge (system Microsoft Edge)")
+    p.add_argument("--proxy", help="http|https://[user:pass@]host:port or socks5://host:port (Edge requires an unauthenticated proxy)")
     p.add_argument("--extension", action="append", default=[], metavar="DIR", help="extracted extension dir with manifest.json (repeatable)")
     p.add_argument("--bypass", action="append", default=[], metavar="HOSTS",
                    help="hosts reached directly, not via the proxy, e.g. the extension's backend (comma-separated, repeatable)")
+    p.add_argument("--timezone", help="IANA timezone for edge profiles (default: America/Los_Angeles)")
+    p.add_argument("--locale", help="BCP-47 locale for edge profiles (default: en-US)")
     p.add_argument("--allow-no-gecko-id", action="store_true", help="accept extensions without a fixed gecko id")
     p.add_argument("--json", action="store_true", help="print one JSON object on stdout ({\"ok\": ...}); messages go to stderr")
     p.set_defaults(func=cmd_new)
@@ -490,7 +573,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name")
     p.add_argument("--url", help="page to load first")
     p.add_argument("-d", "--detach", action="store_true", help="run in the background, survive the terminal closing")
-    p.add_argument("--ext-context", type=extctx.parse_arg, metavar="GECKO_ID=FILE",
+    p.add_argument("--ext-context", type=extctx.parse_arg, metavar="EXT_ID=FILE",
                    help="pass FILE (a JSON object, read now) to that extension's options page once the window is up, "
                         "as #fpbctx=<base64url>; with --detach, returns after the attempt")
     p.add_argument("--json", action="store_true", help="with --detach: print one JSON object on stdout")
@@ -514,6 +597,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("delete", help="delete a profile and its browser data")
     p.add_argument("name")
     p.add_argument("--yes", action="store_true")
+    p.add_argument("--json", action="store_true", help="print one JSON object on stdout ({\"ok\": ...}); messages go to stderr")
     p.set_defaults(func=cmd_delete)
 
     p = sub.add_parser("set-proxy", help="change a profile's proxy ('none' for direct)")

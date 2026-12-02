@@ -154,6 +154,34 @@ def find_browser() -> Optional[BrowserInstall]:
     return BrowserInstall(version=version, install_dir=install_dir, cache_dir=Path(INSTALL_DIR))
 
 
+def find_edge() -> Optional[Path]:
+    """Locate the installed system Microsoft Edge binary, if present."""
+    if sys.platform == "darwin":
+        candidates = [
+            Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            Path.home() / "Applications" / "Microsoft Edge.app" / "Contents" / "MacOS" / "Microsoft Edge",
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        return None
+    if sys.platform == "win32":
+        candidates = [
+            Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe",
+            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Microsoft/Edge/Application/msedge.exe",
+        ]
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        return None
+    for name in ("microsoft-edge", "microsoft-edge-stable"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    fallback = Path("/opt/microsoft/msedge/msedge")
+    return fallback if fallback.is_file() else None
+
+
 def is_macos() -> bool:
     return sys.platform == "darwin"
 
